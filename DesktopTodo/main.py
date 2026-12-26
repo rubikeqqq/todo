@@ -810,9 +810,11 @@ class TodoApp:
         h = self._current_height()
         try:
             x, y = self.root.winfo_x(), self.root.winfo_y()
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
         except tk.TclError:
             return
-        sh = self.root.winfo_screenheight()
+        x = max(0, min(x, max(0, sw - self.width)))
         if y + h > sh - self.sp(8):
             y = max(0, sh - h - self.sp(8))
         self.root.geometry(f"{self.width}x{h}+{x}+{y}")
@@ -822,16 +824,17 @@ class TodoApp:
     def _restore_window(self) -> None:
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        h = self._current_height()
         x, y = self.data.get("x"), self.data.get("y")
         if x is None or y is None:
             x = sw - self.width - self.sp(40)
             y = self.sp(70)
-        # 保证标题栏始终可通过拖动找回
-        x = max(self.sp(8) - self.width + self.sp(120), min(int(x), sw - self.sp(120)))
-        y = max(0, min(int(y), sh - self.header_h - self.sp(8)))
+        # 保证整个窗口在屏幕内：显示缩放变化或旧位置失效时也不会跑到屏幕外点不到
+        x = max(0, min(int(x), max(0, sw - self.width)))
+        y = max(0, min(int(y), max(0, sh - h)))
         self.data["x"], self.data["y"] = int(x), int(y)
 
-        self.root.geometry(f"{self.width}x{self._current_height()}+{int(x)}+{int(y)}")
+        self.root.geometry(f"{self.width}x{h}+{int(x)}+{int(y)}")
         self.root.attributes("-alpha", max(ALPHA_MIN, min(1.0, float(self.data["alpha"]))))
         self.root.attributes("-topmost", bool(self.data["topmost"]))
         self.root.deiconify()
@@ -885,6 +888,7 @@ class TodoApp:
         try:
             if self.edge:
                 self._release_edge()
+            self._ensure_on_screen()
             self.root.deiconify()
             hide_from_taskbar(self.root)
             if bool(self.data.get("topmost", True)):
@@ -936,6 +940,24 @@ class TodoApp:
             pass
         self.root.geometry(f"+{max(0, int(x))}+{int(y)}")
 
+    def _ensure_on_screen(self) -> None:
+        """把窗口拉回屏幕内（显示缩放变化或位置异常时保证鼠标点得到）。"""
+        try:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            h = self.root.winfo_height()
+            if h <= 1:
+                h = self._current_height()
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            cx = max(0, min(x, max(0, sw - self.width)))
+            cy = max(0, min(y, max(0, sh - h)))
+            if (cx, cy) != (x, y):
+                self._move_window(cx, cy)
+                self.data["x"], self.data["y"] = cx, cy
+                self._save()
+        except tk.TclError:
+            pass
+
     def _visible_xy(self) -> tuple[int, int]:
         """窗口“对用户可见”的位置（贴边隐藏时返回展开后的位置，用于保存）。"""
         try:
@@ -957,23 +979,42 @@ class TodoApp:
                 x = self.root.winfo_x()
             if y is None:
                 y = self.root.winfo_y()
-            if x <= EDGE_SNAP:
+            snap = self.sp(EDGE_SNAP)
+            if x <= snap:
                 return "left"
-            if x + self.width >= sw - EDGE_SNAP:
+            if x + self.width >= sw - snap:
                 return "right"
-            if y <= EDGE_SNAP:
+            if y <= snap:
                 return "top"
         except tk.TclError:
             pass
         return None
 
     def _apply_edge_after_drag(self, x: int | None = None, y: int | None = None) -> None:
-        """拖动结束后：贴着屏幕上/左/右边缘就收起到边缘，离开边缘则取消贴边。"""
+        """拖动结束后：贴着屏幕上/左/右边缘就收起到边缘；否则把窗口限制在屏幕内。"""
         self.edge = self._detect_edge(x, y)
         self.auto_hidden = False
         self._edge_leave_at = None
         if self.edge:
             self._hide_to_edge()
+            return
+        # 没贴边：防止窗口被拖到屏幕外（例如显示缩放变化后底部/右侧点不到）
+        try:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            if x is None:
+                x = self.root.winfo_x()
+            if y is None:
+                y = self.root.winfo_y()
+            h = self.root.winfo_height()
+            cx = max(0, min(int(x), max(0, sw - self.width)))
+            cy = max(0, min(int(y), max(0, sh - h)))
+            if (cx, cy) != (int(x), int(y)):
+                self._move_window(cx, cy)
+                self.data["x"], self.data["y"] = cx, cy
+                self._save()
+        except tk.TclError:
+            pass
 
     def _hide_to_edge(self) -> None:
         """把窗口移到屏幕外，只在屏幕边缘留一条细边。"""
@@ -982,13 +1023,14 @@ class TodoApp:
         try:
             sw = self.root.winfo_screenwidth()
             x, y = self.root.winfo_x(), self.root.winfo_y()
+            peek = self.sp(EDGE_PEEK)
             if self.edge == "right":
-                self._move_window(sw - EDGE_PEEK, y)
+                self._move_window(sw - peek, y)
             elif self.edge == "left":
-                self._move_window(-(self.width - EDGE_PEEK), y)
+                self._move_window(-(self.width - peek), y)
             else:  # 顶部：向上移出屏幕
                 h = self.root.winfo_height()
-                self._move_window(x, -(h - EDGE_PEEK))
+                self._move_window(x, -(h - peek))
             self.auto_hidden = True
             self._edge_leave_at = None
         except tk.TclError:
@@ -1046,12 +1088,13 @@ class TodoApp:
                 px, py = self.root.winfo_pointerxy()
                 sw = self.root.winfo_screenwidth()
                 if self.auto_hidden:
+                    trigger = self.sp(EDGE_TRIGGER)
                     if self.edge == "right":
-                        near = px >= sw - EDGE_TRIGGER
+                        near = px >= sw - trigger
                     elif self.edge == "left":
-                        near = px <= EDGE_TRIGGER
+                        near = px <= trigger
                     else:  # 顶部
-                        near = py <= EDGE_TRIGGER
+                        near = py <= trigger
                     if near:
                         self._show_from_edge()
                 else:
